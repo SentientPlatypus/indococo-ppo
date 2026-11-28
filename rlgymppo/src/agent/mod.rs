@@ -23,12 +23,14 @@ use rayon::prelude::*;
 use rlgymppo_utils::Report;
 
 use crate::OptimizerNetwork;
-use crate::agent::config::{PpoLearnerConfig, RegenConfig};
+use crate::agent::config::{MaskUpload, PpoLearnerConfig, RegenConfig};
 use crate::agent::gae::{GAEOutput, get_gae};
 use crate::agent::model::{Actic, Net, PPOOutput};
 use crate::agent::ppo_loss::{PolicyLoss, clipped_policy_loss};
 use crate::agent::update_magnitude::ParamSnapshot;
-use crate::base::{Memory, TerminalState, get_batch_1d, get_states_batch_range};
+use crate::base::{Memory, TerminalState, get_batch_1d, get_states_batch_range, get_states_batch_range_split};
+#[cfg(feature = "torch")]
+use crate::base::{PinnedF16Staging, get_states_batch_range_pinned, tch_device_of};
 use crate::utils::running_stat::Stats;
 
 pub struct Ppo {
@@ -57,7 +59,17 @@ pub struct Ppo {
     /// `last_plasticity` so transfer rounds never emit frozen-critic keys
     /// and PPO never emits head keys.
     last_transfer_plasticity: Option<PolicyPlasticitySnapshot>,
+    /// Value-pass output of the most recent `learn` call, kept so
+    /// `learn-replay` can write `old_values.f32`.
+    pub(crate) last_old_values: Option<Vec<f32>>,
+    /// Reusable pinned host buffers for the resident f16 upload. Allocated
+    /// on first use when `pinned_upload` is on and the device is CUDA.
+    #[cfg(feature = "torch")]
+    pinned_states: Option<PinnedF16Staging>,
+    #[cfg(feature = "torch")]
+    pinned_extras: Option<PinnedF16Staging>,
 }
+
 
 /// Parameter snapshot used by regenerative regularization. Cloned device
 /// tensors, so enabling `regen` holds one extra copy of the parameters.
@@ -138,6 +150,11 @@ impl Ppo {
             adv_scale_ema: 1.0,
             last_plasticity: None,
             last_transfer_plasticity: None,
+            last_old_values: None,
+            #[cfg(feature = "torch")]
+            pinned_states: None,
+            #[cfg(feature = "torch")]
+            pinned_extras: None,
         }
     }
 
@@ -162,6 +179,11 @@ impl Ppo {
             adv_scale_ema: 1.0,
             last_plasticity: None,
             last_transfer_plasticity: None,
+            last_old_values: None,
+            #[cfg(feature = "torch")]
+            pinned_states: None,
+            #[cfg(feature = "torch")]
+            pinned_extras: None,
         }
     }
 
@@ -369,6 +391,40 @@ impl Ppo {
     }
 }
 
+
+fn speed_profile_enabled() -> bool {
+    matches!(std::env::var("INDOCOCO_SPEED_PROFILE"), Ok(ref value) if value == "1")
+}
+
+/// One-element readback that waits for previously queued kernels. Timing
+/// only: the tensor is not used in the update.
+fn profile_sync(device: &Device) {
+    let token = Tensor::<1>::from_data(TensorData::new(vec![0.0f32], [1]), device);
+    let _ = Transaction::default().register(token).execute();
+}
+
+fn nop_sync(_device: &Device) {}
+
+/// `1 - Var(y - yhat) / Var(y)`, population variance. Metric only.
+fn explained_variance(y: &[f32], yhat: &[f32]) -> f64 {
+    assert_eq!(y.len(), yhat.len());
+    let n = y.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mean = |xs: &[f32]| xs.iter().copied().sum::<f32>() / xs.len() as f32;
+    let var = |xs: &[f32], m: f32| {
+        xs.iter().map(|x| (x - m).powi(2)).sum::<f32>() / xs.len() as f32
+    };
+    let y_var = var(y, mean(y));
+    if y_var <= f32::EPSILON {
+        return 0.0;
+    }
+    let resid: Vec<f32> = y.iter().zip(yhat).map(|(r, v)| r - v).collect();
+    let resid_var = var(&resid, mean(&resid));
+    f64::from(1.0 - resid_var / y_var)
+}
+
 impl Ppo {
     pub fn learn<R: Rng>(
         &mut self,
@@ -430,14 +486,153 @@ impl Ppo {
         // instead of once per phase, at half the bytes. Timed as staging
         // work (including the parallel `f32` to `f16` conversion).
         let resident_start = Instant::now();
-        let resident_states = get_states_batch_range(
-            memory.states(),
-            memory.state_width(),
-            0,
-            rollout_size,
-            &self.device,
-        );
+        let profile = speed_profile_enabled();
+        // Width is needed both for the resident extras upload and for the
+        // truncation-bootstrap critic concat later in this function.
+        let extra_width = memory.critic_extra_width();
+        #[cfg(feature = "torch")]
+        let pinned_dev = if self.config.pinned_upload {
+            tch_device_of(&self.device).filter(|d| matches!(d, tch::Device::Cuda(_)))
+        } else {
+            None
+        };
+        #[cfg(feature = "torch")]
+        let (resident_states, resident_extras, convert_secs, h2d_secs) = if let Some(tch_dev) = pinned_dev {
+            let sync_fn: fn(&Device) = if profile { profile_sync } else { nop_sync };
+            let states_st = self
+                .pinned_states
+                .get_or_insert_with(|| PinnedF16Staging::new(rollout_size, memory.state_width(), tch_dev));
+            let (states, c1, h1) = get_states_batch_range_pinned(
+                states_st,
+                memory.states(),
+                memory.state_width(),
+                0,
+                rollout_size,
+                &self.device,
+                tch_dev,
+                sync_fn,
+            );
+            let mut convert_secs = c1;
+            let mut h2d_secs = h1;
+            let extras = (extra_width > 0).then(|| {
+                let ex_st = self
+                    .pinned_extras
+                    .get_or_insert_with(|| PinnedF16Staging::new(rollout_size, extra_width, tch_dev));
+                let (ex, c2, h2) = get_states_batch_range_pinned(
+                    ex_st,
+                    memory.critic_extras(),
+                    extra_width,
+                    0,
+                    rollout_size,
+                    &self.device,
+                    tch_dev,
+                    sync_fn,
+                );
+                convert_secs += c2;
+                h2d_secs += h2;
+                ex
+            });
+            (states, extras, convert_secs, h2d_secs)
+        } else if profile {
+            let mut convert_secs = 0.0;
+            let mut h2d_secs = 0.0;
+            let (states, c1, h1) = get_states_batch_range_split(
+                memory.states(),
+                memory.state_width(),
+                0,
+                rollout_size,
+                &self.device,
+                profile_sync,
+            );
+            convert_secs += c1;
+            h2d_secs += h1;
+            let extras = (extra_width > 0).then(|| {
+                let (ex, c2, h2) = get_states_batch_range_split(
+                    memory.critic_extras(),
+                    extra_width,
+                    0,
+                    rollout_size,
+                    &self.device,
+                    profile_sync,
+                );
+                convert_secs += c2;
+                h2d_secs += h2;
+                ex
+            });
+            (states, extras, convert_secs, h2d_secs)
+        } else {
+            let states = get_states_batch_range(
+                memory.states(),
+                memory.state_width(),
+                0,
+                rollout_size,
+                &self.device,
+            );
+            let extras = (extra_width > 0).then(|| {
+                get_states_batch_range(
+                    memory.critic_extras(),
+                    extra_width,
+                    0,
+                    rollout_size,
+                    &self.device,
+                )
+            });
+            (states, extras, 0.0, 0.0)
+        };
+        #[cfg(not(feature = "torch"))]
+        let (resident_states, resident_extras, convert_secs, h2d_secs) = if profile {
+            let mut convert_secs = 0.0;
+            let mut h2d_secs = 0.0;
+            let (states, c1, h1) = get_states_batch_range_split(
+                memory.states(),
+                memory.state_width(),
+                0,
+                rollout_size,
+                &self.device,
+                profile_sync,
+            );
+            convert_secs += c1;
+            h2d_secs += h1;
+            let extras = (extra_width > 0).then(|| {
+                let (ex, c2, h2) = get_states_batch_range_split(
+                    memory.critic_extras(),
+                    extra_width,
+                    0,
+                    rollout_size,
+                    &self.device,
+                    profile_sync,
+                );
+                convert_secs += c2;
+                h2d_secs += h2;
+                ex
+            });
+            (states, extras, convert_secs, h2d_secs)
+        } else {
+            let states = get_states_batch_range(
+                memory.states(),
+                memory.state_width(),
+                0,
+                rollout_size,
+                &self.device,
+            );
+            let extras = (extra_width > 0).then(|| {
+                get_states_batch_range(
+                    memory.critic_extras(),
+                    extra_width,
+                    0,
+                    rollout_size,
+                    &self.device,
+                )
+            });
+            (states, extras, 0.0, 0.0)
+        };
         let resident_secs = resident_start.elapsed().as_secs_f64();
+        if profile {
+            profile_sync(&self.device);
+            metrics["Prof/resident convert"] = convert_secs.into();
+            metrics["Prof/resident h2d"] = h2d_secs.into();
+            metrics["Prof/resident upload"] = resident_start.elapsed().as_secs_f64().into();
+        }
 
         // Compute old critic values for GAE in chunks sliced from the
         // resident states: no upload per chunk, and no second shared-head
@@ -459,7 +654,17 @@ impl Ppo {
                     .narrow(0, start, end - start)
                     .cast(DType::F32);
                 let features = nodiff_net.apply_shared_head(states);
-                transaction = transaction.register(nodiff_net.critic.forward(features));
+                let critic_in = match &resident_extras {
+                    Some(ex) => Tensor::cat(
+                        vec![
+                            features,
+                            ex.clone().narrow(0, start, end - start).cast(DType::F32),
+                        ],
+                        1,
+                    ),
+                    None => features,
+                };
+                transaction = transaction.register(nodiff_net.critic.forward(critic_in));
             }
 
             let mut values = Vec::with_capacity(n);
@@ -470,6 +675,10 @@ impl Ppo {
             values
         };
         metrics["PPO/value inference time"] = value_inference_start.elapsed().as_secs_f64().into();
+        if profile {
+            profile_sync(&self.device);
+            metrics["Prof/value pass"] = value_inference_start.elapsed().as_secs_f64().into();
+        }
 
         let return_std = if self.config.standardize_returns {
             stats.return_stat.get_std()
@@ -509,7 +718,20 @@ impl Ppo {
                         .cast(DType::F32);
 
                     let features = nodiff_net.apply_shared_head(batch);
-                    transaction = transaction.register(nodiff_net.critic.forward(features));
+                    let critic_in = if extra_width > 0 {
+                        let extras = get_states_batch_range(
+                            &memory.trunc_next_extras()[..window_truncations * extra_width],
+                            extra_width,
+                            start,
+                            end,
+                            &self.device,
+                        )
+                        .cast(DType::F32);
+                        Tensor::cat(vec![features, extras], 1)
+                    } else {
+                        features
+                    };
+                    transaction = transaction.register(nodiff_net.critic.forward(critic_in));
                 }
 
                 let mut values = Vec::with_capacity(window_truncations);
@@ -522,7 +744,12 @@ impl Ppo {
         };
 
         metrics["PPO/trunc bootstrap time"] = trunc_start.elapsed().as_secs_f64().into();
+        if profile {
+            profile_sync(&self.device);
+            metrics["Prof/trunc"] = trunc_start.elapsed().as_secs_f64().into();
+        }
 
+        let old_values_cpu = old_values.clone();
         let gae_start = Instant::now();
         let GAEOutput {
             returns,
@@ -543,6 +770,15 @@ impl Ppo {
         );
         metrics["GAE/time"] = gae_start.elapsed().as_secs_f64().into();
         metrics["GAE/reward clip portion"] = rew_clip_portion.into();
+        // Metric only. `returns` are unnormalized Monte-Carlo sums; `target_vals`
+        // and `old_values` are in the critic's normalized space. Training math
+        // is unchanged.
+        metrics["PPO/explained variance"] =
+            explained_variance(&target_vals, &old_values_cpu).into();
+        self.last_old_values = Some(old_values_cpu);
+        if profile {
+            metrics["Prof/GAE"] = gae_start.elapsed().as_secs_f64().into();
+        }
 
         // GAE distribution metrics.
         let n = returns.len().max(1) as f32;
@@ -653,10 +889,20 @@ impl Ppo {
         // resident tensor, and trains. VRAM holds the resident states plus
         // one batch instead of the full rollout plus one batch.
         let epoch_batches_ref = &epoch_batches;
+        let mut minibatch_prof: Vec<f64> = Vec::new();
         std::thread::scope(|scope| {
             // Bounded so at most two filled batches queue up: caps queued
             // CPU RAM and keeps the producer from racing pointlessly ahead.
             let (staged_tx, staged_rx) = std::sync::mpsc::sync_channel::<StagedBatch>(2);
+
+            let mask_upload = self.config.mask_upload;
+            let skip_masks = match mask_upload {
+                MaskUpload::Auto => {
+                    let masks = memory.action_masks();
+                    !masks.is_empty() && masks.par_iter().all(|&m| m == 1)
+                }
+                MaskUpload::I64 | MaskUpload::U8 => false,
+            };
 
             scope.spawn(move || {
                 for batch_indices in epoch_batches_ref {
@@ -666,6 +912,7 @@ impl Ppo {
                         &target_vals,
                         &clip_eps,
                         batch_indices,
+                        !skip_masks,
                     );
                     if staged_tx.send(staged).is_err() {
                         break;
@@ -699,8 +946,14 @@ impl Ppo {
                     ),
                     &self.device,
                 );
-                let states = resident_b.clone().select(0, index).cast(DType::F32);
-                let batch = GpuBatch::from_staged(states, staged, &self.device);
+                let states = resident_b.clone().select(0, index.clone()).cast(DType::F32);
+                let extras = resident_extras.as_ref().map(|ex| {
+                    ex.clone().select(0, index).cast(DType::F32)
+                });
+                let batch = GpuBatch::from_staged(states, extras, staged, &self.device, mask_upload);
+                if profile {
+                    profile_sync(&self.device);
+                }
                 upload_time += upload_start.elapsed();
                 self.train_gpu_batch(
                     &mut net,
@@ -708,21 +961,38 @@ impl Ppo {
                     &mut metric_totals,
                     &mut optim_time,
                     lr_scale,
+                    profile,
+                    &mut minibatch_prof,
                 );
                 batch_training_time += training_start.elapsed();
             }
+            if profile {
+                metrics["Prof/per-batch upload"] = upload_time.as_secs_f64().into();
+            }
             metrics["PPO/upload time"] = upload_time.as_secs_f64().into();
             metrics["PPO/optimizer step time"] = optim_time.as_secs_f64().into();
+            if profile {
+                profile_sync(&self.device);
+                metrics["Prof/optimizer step"] = optim_time.as_secs_f64().into();
+            }
         });
 
         metrics["PPO/training time"] = training_start.elapsed().as_secs_f64().into();
         metrics["PPO/batch staging time"] = batch_staging_time.as_secs_f64().into();
         metrics["PPO/batch training time"] = batch_training_time.as_secs_f64().into();
+        if profile {
+            for (i, dt) in minibatch_prof.iter().enumerate() {
+                metrics[format!("Prof/minibatch fwd+bwd {i}")] = (*dt).into();
+            }
+            metrics["Prof/minibatch fwd+bwd sum"] =
+                minibatch_prof.iter().copied().sum::<f64>().into();
+        }
 
         // Plasticity diagnostics, re-emitted every iteration from the cache
         // so the keys stay present between recomputations. Gated by
         // `plasticity_log_interval` (`None` pays nothing).
         {
+            let plast_start = Instant::now();
             let sample_len = rollout_size.min(2048);
             let sample = resident_b.clone().narrow(0, 0, sample_len).cast(DType::F32);
             self.maybe_log_plasticity(
@@ -733,6 +1003,11 @@ impl Ppo {
                 sample,
                 metrics,
             );
+            if profile {
+                profile_sync(&self.device);
+                metrics["Prof/plasticity and magnitudes"] =
+                    plast_start.elapsed().as_secs_f64().into();
+            }
         }
 
         stats.cumulative_timesteps += rollout_size as u64;
@@ -743,6 +1018,7 @@ impl Ppo {
             1.max(rollout_size.div_ceil(self.config.batch_size) * self.config.epochs) as f32;
 
         // Synchronize the accumulated scalar metrics only once after all epochs.
+        let readback_start = Instant::now();
         let [entropy_data, kl_data, clip_data, policy_data, critic_data] = Transaction::default()
             .register(metric_totals.entropy)
             .register(metric_totals.divergence)
@@ -772,6 +1048,9 @@ impl Ppo {
             .execute();
         let [policy_magnitude, critic_magnitude] =
             [0, 1].map(|i| f64::from(squared_distances[i].try_to_vec::<f32>().unwrap()[0]).sqrt());
+        if profile {
+            metrics["Prof/final metric readback"] = readback_start.elapsed().as_secs_f64().into();
+        }
 
         metrics["Loss/entropy"] = mean_entropy.into();
         metrics["Loss/KL divergence"] = mean_divergence.into();
@@ -803,6 +1082,8 @@ impl Ppo {
         metric_totals: &mut MetricTotals,
         optim_time: &mut Duration,
         lr_scale: f64,
+        profile: bool,
+        minibatch_prof: &mut Vec<f64>,
     ) {
         let mut actor_gradients = GradientsAccumulator::new();
         let mut critic_gradients = GradientsAccumulator::new();
@@ -814,6 +1095,7 @@ impl Ppo {
             let mini_batch = batch.slice(offset, mini_batch_len);
 
             let state_batch = mini_batch.states;
+            let extras_batch = mini_batch.extras;
             let action_batch = mini_batch.actions;
             let old_log_probs_batch = mini_batch.old_log_probs;
             let advantage_batch = mini_batch.advantages;
@@ -821,9 +1103,11 @@ impl Ppo {
             let mask_batch = mini_batch.action_masks;
             let clip_eps_batch = mini_batch.clip_eps;
 
+            let mb_start = Instant::now();
             self.train_mini_batch(
                 net,
                 state_batch,
+                extras_batch,
                 action_batch,
                 old_log_probs_batch,
                 advantage_batch,
@@ -836,6 +1120,10 @@ impl Ppo {
                 &mut shared_head_gradients,
                 metric_totals,
             );
+            if profile {
+                profile_sync(&self.device);
+                minibatch_prof.push(mb_start.elapsed().as_secs_f64());
+            }
         }
 
         let optim_start = Instant::now();
@@ -854,6 +1142,7 @@ impl Ppo {
         &self,
         net: &Actic,
         state_batch: Tensor<2>,
+        extras_batch: Option<Tensor<2>>,
         action_batch: Tensor<2, Int>,
         old_log_probs_batch: Tensor<2>,
         advantage_batch: Tensor<2>,
@@ -869,7 +1158,17 @@ impl Ppo {
         let PPOOutput {
             log_probs: log_prob,
             values: value_batch,
-        } = net.forward_with(state_batch, mask_batch, self.config.precision);
+        } = if let Some(extras) = extras_batch {
+            let features = net.apply_shared_head(state_batch.clone());
+            let log_probs = net.actor.log_probs_with(features, mask_batch, self.config.precision.policy);
+            let values = net.critic.forward_with(
+                Tensor::cat(vec![state_batch, extras], 1),
+                self.config.precision.critic,
+            );
+            PPOOutput::new(log_probs, values)
+        } else {
+            net.forward_with(state_batch, mask_batch, self.config.precision)
+        };
 
         let PolicyLoss {
             actor_loss,
@@ -1054,8 +1353,27 @@ impl Ppo {
     }
 }
 
+
+fn upload_action_masks(
+    masks: &[u8],
+    rows: usize,
+    width: usize,
+    device: &Device,
+    mode: MaskUpload,
+) -> Tensor<2> {
+    let data = TensorData::new(masks.to_vec(), [rows, width]);
+    let int = match mode {
+        MaskUpload::I64 => Tensor::<2, Int>::from_data(data, device),
+        MaskUpload::U8 | MaskUpload::Auto => {
+            Tensor::<2, Int>::from_data(data, (device, DType::U8))
+        }
+    };
+    int.cast(FloatDType::F32)
+}
+
 struct GpuBatch {
     states: Tensor<2>,
+    extras: Option<Tensor<2>>,
     actions: Tensor<2, Int>,
     old_log_probs: Tensor<2>,
     advantages: Tensor<2>,
@@ -1096,6 +1414,7 @@ impl StagedBatch {
         target_vals: &[f32],
         clip_eps: &[f32],
         indices: &[usize],
+        include_masks: bool,
     ) -> Self {
         let fill_start = Instant::now();
         let rows = indices.len();
@@ -1130,7 +1449,7 @@ impl StagedBatch {
             .collect::<Vec<_>>();
 
         let mut batch_masks = Vec::new();
-        if !stored_masks.is_empty() {
+        if include_masks && !stored_masks.is_empty() {
             batch_masks = vec![0u8; rows * mask_width];
             batch_masks
                 .par_chunks_mut(mask_width)
@@ -1158,21 +1477,24 @@ impl StagedBatch {
 impl GpuBatch {
     /// Combine GPU-gathered states with one staged small-field batch. The
     /// staging `Vec`s move into `TensorData` with no further copy on host.
-    fn from_staged(states: Tensor<2>, staged: StagedBatch, device: &Device) -> Self {
+    fn from_staged(
+        states: Tensor<2>,
+        extras: Option<Tensor<2>>,
+        staged: StagedBatch,
+        device: &Device,
+        mask_upload: MaskUpload,
+    ) -> Self {
         let rows = staged.rows;
         Self {
             states,
+            extras,
             actions: Tensor::from_data(TensorData::new(staged.actions, [rows, 1]), device),
             old_log_probs: Tensor::from_data(TensorData::new(staged.log_probs, [rows, 1]), device),
             advantages: Tensor::from_data(TensorData::new(staged.advantages, [rows, 1]), device),
             target_vals: Tensor::from_data(TensorData::new(staged.target_vals, [rows, 1]), device),
             clip_eps: Tensor::from_data(TensorData::new(staged.clip_eps, [rows, 1]), device),
             action_masks: (!staged.masks.is_empty()).then(|| {
-                Tensor::<2, Int>::from_data(
-                    TensorData::new(staged.masks, [rows, staged.mask_width]),
-                    device,
-                )
-                .cast(FloatDType::F32)
+                upload_action_masks(&staged.masks, rows, staged.mask_width, device, mask_upload)
             }),
         }
     }
@@ -1181,6 +1503,7 @@ impl GpuBatch {
     fn slice(&self, offset: usize, len: usize) -> Self {
         Self {
             states: self.states.clone().narrow(0, offset, len),
+            extras: self.extras.as_ref().map(|ex| ex.clone().narrow(0, offset, len)),
             actions: self.actions.clone().narrow(0, offset, len),
             old_log_probs: self.old_log_probs.clone().narrow(0, offset, len),
             advantages: self.advantages.clone().narrow(0, offset, len),
@@ -1531,6 +1854,31 @@ fn policy_plasticity_snapshot(
     }
 }
 
+#[cfg(test)]
+mod explained_variance_tests {
+    use super::explained_variance;
+
+    #[test]
+    fn perfect_predictions_give_one() {
+        let returns = [1.0f32, 2.0, 3.0, 4.0];
+        assert!((explained_variance(&returns, &returns) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mean_predictions_give_zero() {
+        let returns = [1.0f32, 2.0, 3.0, 4.0];
+        let old = [2.5f32; 4];
+        assert!(explained_variance(&returns, &old).abs() < 1e-6);
+    }
+
+    #[test]
+    fn constant_returns_give_zero() {
+        let returns = [3.0f32, 3.0, 3.0];
+        let old = [1.0f32, 2.0, 3.0];
+        assert_eq!(explained_variance(&returns, &old), 0.0);
+    }
+}
+
 #[cfg(all(test, any(feature = "flex", feature = "torch")))]
 mod runtime_device_tests {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1843,5 +2191,73 @@ mod runtime_device_tests {
             critic: ComputePrecision::Bf16,
         };
         exercise_full_learn(Device::libtorch().autodiff(), precision);
+    }
+}
+
+
+#[cfg(test)]
+mod mask_upload_tests {
+    use super::{MaskUpload, upload_action_masks};
+    use crate::agent::config::PpoLearnerConfig;
+    use burn::prelude::*;
+    use burn::tensor::{DType, TensorData};
+
+    fn masks_to_f32(masks: &[u8], rows: usize, width: usize, mode: MaskUpload) -> Vec<f32> {
+        let device = Default::default();
+        let t = upload_action_masks(masks, rows, width, &device, mode);
+        t.into_data().try_to_vec::<f32>().unwrap()
+    }
+
+    #[test]
+    fn default_mask_upload_is_i64_and_pinned_off() {
+        let c = PpoLearnerConfig::default();
+        assert_eq!(c.mask_upload, MaskUpload::I64);
+        assert!(!c.pinned_upload);
+    }
+
+    #[test]
+    fn u8_and_i64_uploads_match_on_all_ones() {
+        let rows = 4;
+        let width = 90;
+        let masks = vec![1u8; rows * width];
+        let a = masks_to_f32(&masks, rows, width, MaskUpload::I64);
+        let b = masks_to_f32(&masks, rows, width, MaskUpload::U8);
+        assert_eq!(a, b);
+        assert!(a.iter().all(|&x| x == 1.0));
+    }
+
+    #[test]
+    fn u8_and_i64_uploads_match_on_random_masks() {
+        let rows = 6;
+        let width = 90;
+        let masks: Vec<u8> = (0..rows * width)
+            .map(|i| u8::from(((i * 17) % 3) != 0))
+            .collect();
+        let a = masks_to_f32(&masks, rows, width, MaskUpload::I64);
+        let b = masks_to_f32(&masks, rows, width, MaskUpload::U8);
+        let auto = masks_to_f32(&masks, rows, width, MaskUpload::Auto);
+        assert_eq!(a, b);
+        assert_eq!(a, auto);
+        for (got, raw) in a.iter().zip(masks.iter()) {
+            assert_eq!(*got, f32::from(*raw));
+        }
+    }
+
+    #[test]
+    fn auto_all_ones_scan_is_true() {
+        let ones = vec![1u8; 270];
+        assert!(ones.iter().all(|&m| m == 1));
+        let mixed = {
+            let mut v = ones.clone();
+            v[10] = 0;
+            v
+        };
+        assert!(!mixed.iter().all(|&m| m == 1));
+    }
+
+    #[test]
+    fn tensor_data_u8_keeps_byte_dtype() {
+        let data = TensorData::new(vec![1u8, 0, 1, 1], [2, 2]);
+        assert_eq!(data.dtype(), DType::U8);
     }
 }

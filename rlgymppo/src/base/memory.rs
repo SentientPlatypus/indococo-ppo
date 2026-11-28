@@ -1,6 +1,11 @@
+use std::fs;
+use std::io;
+use std::path::Path;
+
 use burn::prelude::*;
 use burn::tensor::{DType, Device, f16};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 /// Terminal-state encoding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,6 +47,131 @@ pub fn get_states_batch_range(
     Tensor::from_data(TensorData::new(half, [rows, width]), (device, DType::F16))
 }
 
+/// Same upload as [`get_states_batch_range`], with the host convert and the
+/// H2D split timed separately. `sync` should drain the device (e.g. the
+/// learner's `profile_sync`) so `h2d_secs` includes the copy, not just the
+/// launch.
+pub fn get_states_batch_range_split(
+    data: &[f32],
+    width: usize,
+    start: usize,
+    end: usize,
+    device: &Device,
+    sync: impl FnOnce(&Device),
+) -> (Tensor<2>, f64, f64) {
+    let rows = end - start;
+    let convert_start = std::time::Instant::now();
+    let half = convert_states_to_f16(&data[start * width..end * width]);
+    let convert_secs = convert_start.elapsed().as_secs_f64();
+    let h2d_start = std::time::Instant::now();
+    let tensor = Tensor::from_data(TensorData::new(half, [rows, width]), (device, DType::F16));
+    sync(device);
+    (tensor, convert_secs, h2d_start.elapsed().as_secs_f64())
+}
+
+/// Reusable CUDA-pinned host `f16` buffer for the resident state upload.
+/// Only used when `pinned_upload` is on and the device is LibTorch CUDA.
+#[cfg(feature = "torch")]
+pub struct PinnedF16Staging {
+    host: tch::Tensor,
+    cap: usize,
+    width: usize,
+    pin_dev: tch::Device,
+}
+
+#[cfg(feature = "torch")]
+impl PinnedF16Staging {
+    pub fn new(rows: usize, width: usize, pin_dev: tch::Device) -> Self {
+        let rows = rows.max(1);
+        let width = width.max(1);
+        let host = tch::Tensor::empty(
+            [rows as i64, width as i64],
+            (tch::Kind::Half, tch::Device::Cpu),
+        )
+        .pin_memory(pin_dev);
+        assert!(
+            host.is_contiguous(),
+            "pinned staging tensor must be contiguous"
+        );
+        Self {
+            host,
+            cap: rows,
+            width,
+            pin_dev,
+        }
+    }
+
+    fn ensure(&mut self, rows: usize, width: usize, pin_dev: tch::Device) {
+        if self.width != width || self.cap < rows || self.pin_dev != pin_dev {
+            *self = Self::new(rows.max(self.cap), width, pin_dev);
+        }
+    }
+}
+
+/// Map a burn `Device` to a tch CUDA (or CPU) device by hardware identity.
+/// Returns `None` for Flex / CubeCL devices; the caller should fall back.
+#[cfg(feature = "torch")]
+pub fn tch_device_of(device: &Device) -> Option<tch::Device> {
+    #[allow(deprecated)]
+    {
+        for i in 0..8 {
+            if *device == Device::libtorch_cuda(i) {
+                return Some(tch::Device::Cuda(i));
+            }
+        }
+        if *device == Device::libtorch() {
+            return Some(tch::Device::Cpu);
+        }
+    }
+    None
+}
+
+/// Same convert as [`get_states_batch_range`], writing `f16::from_f32` values
+/// into a reusable pinned host buffer and issuing a non-blocking H2D copy.
+/// Bitwise identical to the pageable path when the destination is CUDA.
+#[cfg(feature = "torch")]
+pub fn get_states_batch_range_pinned(
+    staging: &mut PinnedF16Staging,
+    data: &[f32],
+    width: usize,
+    start: usize,
+    end: usize,
+    device: &Device,
+    tch_dev: tch::Device,
+    sync: impl FnOnce(&Device),
+) -> (Tensor<2>, f64, f64) {
+    let rows = end - start;
+    let src = &data[start * width..end * width];
+    debug_assert_eq!(src.len(), rows * width);
+    staging.ensure(rows, width, tch_dev);
+    let convert_start = std::time::Instant::now();
+    // SAFETY: `host` is a contiguous pinned f16 tensor of at least
+    // `rows * width` elements (ensure() grows cap/width first). The
+    // pointer is valid for the write, no other alias is live, and the
+    // tensor outlives this block. Writes use the same f16::from_f32
+    // conversion as the pageable path.
+    unsafe {
+        let ptr = staging.host.data_ptr() as *mut f16;
+        let dst = std::slice::from_raw_parts_mut(ptr, rows * width);
+        dst.par_iter_mut()
+            .zip(src.par_iter())
+            .for_each(|(slot, &x)| *slot = f16::from_f32(x));
+    }
+    let convert_secs = convert_start.elapsed().as_secs_f64();
+    let h2d_start = std::time::Instant::now();
+    let view = if rows == staging.cap && width == staging.width {
+        staging.host.shallow_clone()
+    } else {
+        staging.host.narrow(0, 0, rows as i64)
+    };
+    let gpu = view.to_device_(tch_dev, tch::Kind::Half, true, false);
+    sync(device);
+    let h2d_secs = h2d_start.elapsed().as_secs_f64();
+    let primitive = burn_tch::TchTensor::new(gpu);
+    let tensor = Tensor::<2>::from_primitive::<burn_tch::LibTorch>(primitive);
+    (tensor, convert_secs, h2d_secs)
+}
+
 #[derive(Clone)]
 pub struct Memory {
     /// Per-step observations stored row-major as `[step * state_width..]`.
@@ -66,6 +196,12 @@ pub struct Memory {
     /// builder is configured (same-obs transfer learning).
     old_states: Vec<f32>,
     old_state_width: usize,
+    /// TM12 critic-only extras, row-major `[step * critic_extra_width..]`.
+    /// Empty when the width is 0 (default off).
+    critic_extras: Vec<f32>,
+    critic_extra_width: usize,
+    /// Extras immediately after truncated steps, same order as trunc_next_states.
+    trunc_next_extras: Vec<f32>,
     /// Baseline capacity in rollout rows. Flat buffers convert this to scalar
     /// capacity using their stable row width.
     baseline_steps: usize,
@@ -99,6 +235,39 @@ pub trait ClaimTarget {
         old_state_width: usize,
         trunc_next_state: Option<Vec<f32>>,
     );
+
+    fn push_player_ex(
+        &mut self,
+        states: Vec<f32>,
+        state_width: usize,
+        actions: Vec<usize>,
+        log_probs: Vec<f32>,
+        rewards: Vec<f32>,
+        terminals: Vec<TerminalState>,
+        action_masks: Vec<u8>,
+        action_mask_width: usize,
+        old_states: Vec<f32>,
+        old_state_width: usize,
+        trunc_next_state: Option<Vec<f32>>,
+        critic_extras: Vec<f32>,
+        critic_extra_width: usize,
+        trunc_next_extras: Option<Vec<f32>>,
+    ) {
+        let _ = (critic_extras, critic_extra_width, trunc_next_extras);
+        self.push_player(
+            states,
+            state_width,
+            actions,
+            log_probs,
+            rewards,
+            terminals,
+            action_masks,
+            action_mask_width,
+            old_states,
+            old_state_width,
+            trunc_next_state,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -132,6 +301,42 @@ impl ClaimTarget for Memory {
             trunc_next_state,
         );
     }
+
+    fn push_player_ex(
+        &mut self,
+        states: Vec<f32>,
+        state_width: usize,
+        actions: Vec<usize>,
+        log_probs: Vec<f32>,
+        rewards: Vec<f32>,
+        terminals: Vec<TerminalState>,
+        action_masks: Vec<u8>,
+        action_mask_width: usize,
+        old_states: Vec<f32>,
+        old_state_width: usize,
+        trunc_next_state: Option<Vec<f32>>,
+        critic_extras: Vec<f32>,
+        critic_extra_width: usize,
+        trunc_next_extras: Option<Vec<f32>>,
+    ) {
+        Memory::push_player_ex(
+            self,
+            states,
+            state_width,
+            actions,
+            log_probs,
+            rewards,
+            terminals,
+            action_masks,
+            action_mask_width,
+            old_states,
+            old_state_width,
+            trunc_next_state,
+            critic_extras,
+            critic_extra_width,
+            trunc_next_extras,
+        );
+    }
 }
 
 /// Exclusive row range of a shared [`Memory`] that one pool fills directly.
@@ -148,9 +353,12 @@ pub struct MemoryShard<'a> {
     action_masks: &'a mut [u8],
     old_states: &'a mut [f32],
     trunc_next_states: Vec<f32>,
+    critic_extras: &'a mut [f32],
+    trunc_next_extras: Vec<f32>,
     state_width: usize,
     action_mask_width: usize,
     old_state_width: usize,
+    critic_extra_width: usize,
     rows_written: usize,
     capacity_rows: usize,
 }
@@ -164,6 +372,10 @@ impl<'a> MemoryShard<'a> {
     /// Take the shard's truncation tail for pool-order concatenation.
     pub fn take_trunc_next_states(&mut self) -> Vec<f32> {
         std::mem::take(&mut self.trunc_next_states)
+    }
+
+    pub fn take_trunc_next_extras(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.trunc_next_extras)
     }
 }
 
@@ -206,6 +418,53 @@ impl ClaimTarget for MemoryShard<'_> {
         }
         self.rows_written = end;
     }
+
+    fn push_player_ex(
+        &mut self,
+        states: Vec<f32>,
+        state_width: usize,
+        actions: Vec<usize>,
+        log_probs: Vec<f32>,
+        rewards: Vec<f32>,
+        terminals: Vec<TerminalState>,
+        action_masks: Vec<u8>,
+        action_mask_width: usize,
+        old_states: Vec<f32>,
+        old_state_width: usize,
+        trunc_next_state: Option<Vec<f32>>,
+        critic_extras: Vec<f32>,
+        critic_extra_width: usize,
+        trunc_next_extras: Option<Vec<f32>>,
+    ) {
+        let n = actions.len();
+        debug_assert_eq!(critic_extras.len(), n * critic_extra_width);
+        debug_assert_eq!(critic_extra_width, self.critic_extra_width);
+        let start = self.rows_written;
+        let end = start + n;
+        if critic_extra_width > 0 {
+            self.critic_extras[start * critic_extra_width..end * critic_extra_width]
+                .copy_from_slice(&critic_extras);
+        }
+        if let Some(ns) = trunc_next_extras {
+            debug_assert_eq!(ns.len(), critic_extra_width);
+            self.trunc_next_extras.extend(ns);
+        }
+        // push_player updates rows_written
+        self.push_player(
+            states,
+            state_width,
+            actions,
+            log_probs,
+            rewards,
+            terminals,
+            action_masks,
+            action_mask_width,
+            old_states,
+            old_state_width,
+            trunc_next_state,
+        );
+        debug_assert_eq!(self.rows_written, end);
+    }
 }
 
 impl Memory {
@@ -224,6 +483,9 @@ impl Memory {
             action_mask_width: 0,
             old_states: Vec::new(),
             old_state_width: 0,
+            critic_extras: Vec::new(),
+            critic_extra_width: 0,
+            trunc_next_extras: Vec::new(),
             baseline_steps: capacity,
         }
     }
@@ -295,6 +557,65 @@ impl Memory {
         }
     }
 
+    fn set_extra_width(&mut self, width: usize) {
+        if self.critic_extra_width == 0 {
+            self.critic_extra_width = width;
+            if width > 0 {
+                self.critic_extras
+                    .reserve(self.baseline_steps * width);
+            }
+        } else {
+            debug_assert_eq!(self.critic_extra_width, width);
+        }
+    }
+
+    /// Like [`Self::push_player`], plus optional critic extras (empty when off).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_player_ex(
+        &mut self,
+        states: Vec<f32>,
+        state_width: usize,
+        actions: Vec<usize>,
+        log_probs: Vec<f32>,
+        rewards: Vec<f32>,
+        terminals: Vec<TerminalState>,
+        action_masks: Vec<u8>,
+        action_mask_width: usize,
+        old_states: Vec<f32>,
+        old_state_width: usize,
+        trunc_next_state: Option<Vec<f32>>,
+        critic_extras: Vec<f32>,
+        critic_extra_width: usize,
+        trunc_next_extras: Option<Vec<f32>>,
+    ) {
+        let n = actions.len();
+        debug_assert_eq!(critic_extras.len(), n * critic_extra_width);
+        if let Some(ref ns) = trunc_next_extras {
+            debug_assert_eq!(ns.len(), critic_extra_width);
+        }
+        self.push_player(
+            states,
+            state_width,
+            actions,
+            log_probs,
+            rewards,
+            terminals,
+            action_masks,
+            action_mask_width,
+            old_states,
+            old_state_width,
+            trunc_next_state,
+        );
+        if n == 0 {
+            return;
+        }
+        self.set_extra_width(critic_extra_width);
+        self.critic_extras.extend(critic_extras);
+        if let Some(ns) = trunc_next_extras {
+            self.trunc_next_extras.extend(ns);
+        }
+    }
+
     pub fn merge(&mut self, other: Memory) {
         // No `..` catch-all: listing every field forces a compile error when
         // a field is added, so merges can never silently drop a buffer again.
@@ -310,11 +631,15 @@ impl Memory {
             action_mask_width,
             old_states,
             old_state_width,
+            critic_extras,
+            critic_extra_width,
+            trunc_next_extras,
             baseline_steps: _,
         } = other;
 
         if !actions.is_empty() {
             self.set_widths(state_width, action_mask_width, old_state_width);
+            self.set_extra_width(critic_extra_width);
         }
         self.states.extend(states);
         self.actions.extend(actions);
@@ -324,6 +649,8 @@ impl Memory {
         self.trunc_next_states.extend(trunc_next_states);
         self.action_masks.extend(action_masks);
         self.old_states.extend(old_states);
+        self.critic_extras.extend(critic_extras);
+        self.trunc_next_extras.extend(trunc_next_extras);
     }
 
     /// Move at most `max_steps` samples from `other` into this memory.
@@ -351,6 +678,9 @@ impl Memory {
             action_mask_width,
             old_states,
             old_state_width,
+            critic_extras,
+            critic_extra_width,
+            trunc_next_extras,
             baseline_steps: _,
         } = other;
         let mut terminals = terminals;
@@ -382,11 +712,25 @@ impl Memory {
                 .into_iter()
                 .take(truncations * state_width),
         );
+        self.critic_extras
+            .extend(critic_extras.iter().copied().take(steps * critic_extra_width));
+        self.trunc_next_extras.extend(
+            trunc_next_extras
+                .into_iter()
+                .take(truncations * critic_extra_width),
+        );
         if cut_boundary {
             let next_start = steps * state_width;
             self.trunc_next_states
                 .extend_from_slice(&states[next_start..next_start + state_width]);
+            if critic_extra_width > 0 {
+                let extra_start = steps * critic_extra_width;
+                self.trunc_next_extras.extend_from_slice(
+                    &critic_extras[extra_start..extra_start + critic_extra_width],
+                );
+            }
         }
+        self.set_extra_width(critic_extra_width);
     }
 
     /// Validate the row and boundary contract expected by the learner.
@@ -426,6 +770,13 @@ impl Memory {
                 "old_states has {} values for {rows} rows of width {}",
                 self.old_states.len(),
                 self.old_state_width
+            ));
+        }
+        if self.critic_extras.len() != rows.saturating_mul(self.critic_extra_width) {
+            return Err(format!(
+                "critic_extras has {} values for {rows} rows of width {}",
+                self.critic_extras.len(),
+                self.critic_extra_width
             ));
         }
         let truncations = self
@@ -499,6 +850,18 @@ impl Memory {
         self.old_state_width
     }
 
+    pub fn critic_extras(&self) -> &[f32] {
+        &self.critic_extras
+    }
+
+    pub fn critic_extra_width(&self) -> usize {
+        self.critic_extra_width
+    }
+
+    pub fn trunc_next_extras(&self) -> &[f32] {
+        &self.trunc_next_extras
+    }
+
     pub fn len(&self) -> usize {
         self.actions.len()
     }
@@ -512,11 +875,16 @@ impl Memory {
         self.trunc_next_states.extend(states);
     }
 
+    pub fn append_trunc_next_extras(&mut self, extras: Vec<f32>) {
+        self.trunc_next_extras.extend(extras);
+    }
+
     /// Reset the sparse truncation tail, retaining capacity. The per-row
     /// buffers are left at full length: the exact-budget path overwrites
     /// every row in place (asserted full at the join).
     pub fn clear_trunc_next_states(&mut self) {
         self.trunc_next_states.clear();
+        self.trunc_next_extras.clear();
     }
 
     /// Split exclusive row ranges for `shares` (prefix sums, pool order).
@@ -534,6 +902,8 @@ impl Memory {
         let mut terminals = self.terminals.as_mut_slice();
         let mut masks = self.action_masks.as_mut_slice();
         let mut old = self.old_states.as_mut_slice();
+        let extra_width = self.critic_extra_width;
+        let mut extras = self.critic_extras.as_mut_slice();
         let mut shards = Vec::with_capacity(shares.len());
         for &share in shares {
             let (s_head, s_tail) = states.split_at_mut(share * state_width);
@@ -550,6 +920,8 @@ impl Memory {
             masks = m_tail;
             let (o_head, o_tail) = old.split_at_mut(share * old_width);
             old = o_tail;
+            let (e_head, e_tail) = extras.split_at_mut(share * extra_width);
+            extras = e_tail;
             shards.push(MemoryShard {
                 states: s_head,
                 actions: a_head,
@@ -559,9 +931,12 @@ impl Memory {
                 action_masks: m_head,
                 old_states: o_head,
                 trunc_next_states: Vec::new(),
+                critic_extras: e_head,
+                trunc_next_extras: Vec::new(),
                 state_width,
                 action_mask_width: mask_width,
                 old_state_width: old_width,
+                critic_extra_width: extra_width,
                 rows_written: 0,
                 capacity_rows: share,
             });
@@ -591,8 +966,242 @@ impl Memory {
         self.old_states.clear();
         self.old_states
             .shrink_to(self.baseline_steps * self.old_state_width);
+        self.critic_extras.clear();
+        self.critic_extras
+            .shrink_to(self.baseline_steps * self.critic_extra_width);
+        self.trunc_next_extras.clear();
+        self.trunc_next_extras.shrink_to(0);
+    }
+
+    /// Write this rollout to `dir` as a JSON header plus little-endian raw
+    /// buffers. Used by `INDOCOCO_DUMP_MEMORY` and `learn-replay`.
+    pub fn dump_to_dir(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let rows = self.len();
+        let header = MemoryDumpHeader {
+            version: 1,
+            endian: "little".into(),
+            rows,
+            state_width: self.state_width,
+            action_mask_width: self.action_mask_width,
+            old_state_width: self.old_state_width,
+            truncations: self.truncation_len(),
+            critic_extra_width: self.critic_extra_width,
+        };
+        fs::write(
+            dir.join("header.json"),
+            serde_json::to_string_pretty(&header).expect("memory dump header"),
+        )?;
+        write_f32s(&dir.join("states.f32"), &self.states)?;
+        write_u64s(
+            &dir.join("actions.u64"),
+            self.actions.iter().map(|&a| a as u64),
+            self.actions.len(),
+        )?;
+        write_f32s(&dir.join("log_probs.f32"), &self.log_probs)?;
+        write_f32s(&dir.join("rewards.f32"), &self.rewards)?;
+        write_u8s(
+            &dir.join("terminals.u8"),
+            &self
+                .terminals
+                .iter()
+                .map(|t| terminal_to_wire(*t))
+                .collect::<Vec<_>>(),
+        )?;
+        write_f32s(&dir.join("trunc_next_states.f32"), &self.trunc_next_states)?;
+        write_u8s(&dir.join("action_masks.u8"), &self.action_masks)?;
+        write_f32s(&dir.join("old_states.f32"), &self.old_states)?;
+        write_f32s(&dir.join("critic_extras.f32"), &self.critic_extras)?;
+        write_f32s(&dir.join("trunc_next_extras.f32"), &self.trunc_next_extras)?;
+        Ok(())
+    }
+
+    /// Load a rollout written by [`Self::dump_to_dir`].
+    pub fn load_from_dir(dir: &Path) -> io::Result<Self> {
+        let header: MemoryDumpHeader = serde_json::from_slice(&fs::read(dir.join("header.json"))?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if header.version != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported memory dump version {}", header.version),
+            ));
+        }
+        if header.endian != "little" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported endian {}", header.endian),
+            ));
+        }
+        let rows = header.rows;
+        let states = read_f32s(&dir.join("states.f32"), rows.saturating_mul(header.state_width))?;
+        let actions_u64 = read_u64s(&dir.join("actions.u64"), rows)?;
+        let actions = actions_u64
+            .into_iter()
+            .map(|a| usize::try_from(a).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let log_probs = read_f32s(&dir.join("log_probs.f32"), rows)?;
+        let rewards = read_f32s(&dir.join("rewards.f32"), rows)?;
+        let terminals = read_u8s(&dir.join("terminals.u8"), rows)?
+            .into_iter()
+            .map(|b| {
+                terminal_from_wire(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let trunc_next_states = read_f32s(
+            &dir.join("trunc_next_states.f32"),
+            header.truncations.saturating_mul(header.state_width),
+        )?;
+        let action_masks = read_u8s(
+            &dir.join("action_masks.u8"),
+            rows.saturating_mul(header.action_mask_width),
+        )?;
+        let old_states = read_f32s(
+            &dir.join("old_states.f32"),
+            rows.saturating_mul(header.old_state_width),
+        )?;
+        // Pre-TM12 dumps omit critic extras; treat missing files as empty
+        // so learn-replay can still load an existing profile memory dump.
+        let critic_extras = read_f32s_optional(
+            &dir.join("critic_extras.f32"),
+            rows.saturating_mul(header.critic_extra_width),
+        )?;
+        let trunc_next_extras = read_f32s_optional(
+            &dir.join("trunc_next_extras.f32"),
+            header.truncations.saturating_mul(header.critic_extra_width),
+        )?;
+        let memory = Self {
+            states,
+            state_width: header.state_width,
+            actions,
+            log_probs,
+            rewards,
+            terminals,
+            trunc_next_states,
+            action_masks,
+            action_mask_width: header.action_mask_width,
+            old_states,
+            old_state_width: header.old_state_width,
+            critic_extras,
+            critic_extra_width: header.critic_extra_width,
+            trunc_next_extras,
+            baseline_steps: rows,
+        };
+        memory
+            .validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(memory)
     }
 }
+
+fn terminal_to_wire(terminal: TerminalState) -> u8 {
+    match terminal {
+        TerminalState::None => 0,
+        TerminalState::Normal => 1,
+        TerminalState::Truncated => 2,
+    }
+}
+
+fn terminal_from_wire(value: u8) -> Result<TerminalState, String> {
+    match value {
+        0 => Ok(TerminalState::None),
+        1 => Ok(TerminalState::Normal),
+        2 => Ok(TerminalState::Truncated),
+        other => Err(format!("invalid terminal code {other}")),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct MemoryDumpHeader {
+    version: u32,
+    endian: String,
+    rows: usize,
+    state_width: usize,
+    action_mask_width: usize,
+    old_state_width: usize,
+    truncations: usize,
+    // Default 0 so existing version-1 dumps without this field still parse.
+    #[serde(default)]
+    critic_extra_width: usize,
+}
+
+fn write_f32s(path: &Path, xs: &[f32]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(xs.len() * 4);
+    for &x in xs {
+        buf.extend_from_slice(&x.to_le_bytes());
+    }
+    fs::write(path, buf)
+}
+
+fn write_u64s(path: &Path, xs: impl IntoIterator<Item = u64>, count: usize) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(count * 8);
+    for x in xs {
+        buf.extend_from_slice(&x.to_le_bytes());
+    }
+    fs::write(path, buf)
+}
+
+fn write_u8s(path: &Path, xs: &[u8]) -> io::Result<()> {
+    fs::write(path, xs)
+}
+
+fn read_f32s(path: &Path, expected: usize) -> io::Result<Vec<f32>> {
+    let bytes = fs::read(path)?;
+    if bytes.len() != expected.saturating_mul(4) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: got {} bytes, expected {expected} f32 values",
+                path.display(),
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect())
+}
+
+fn read_f32s_optional(path: &Path, expected: usize) -> io::Result<Vec<f32>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    read_f32s(path, expected)
+}
+
+fn read_u64s(path: &Path, expected: usize) -> io::Result<Vec<u64>> {
+    let bytes = fs::read(path)?;
+    if bytes.len() != expected.saturating_mul(8) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: got {} bytes, expected {expected} u64 values",
+                path.display(),
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(bytes
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect())
+}
+
+fn read_u8s(path: &Path, expected: usize) -> io::Result<Vec<u8>> {
+    let bytes = fs::read(path)?;
+    if bytes.len() != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: got {} bytes, expected {expected}",
+                path.display(),
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
 
 #[cfg(test)]
 mod regression_tests {
@@ -636,6 +1245,44 @@ mod regression_tests {
                 assert!(rel_err < 0.001, "{original} -> {back}");
             }
         }
+    }
+
+
+    #[test]
+    fn dump_and_load_roundtrip_preserves_every_buffer() {
+        let mut memory = Memory::with_capacity(8);
+        push_steps(&mut memory, 0, 3, TerminalState::Truncated);
+        push_steps(&mut memory, 3, 2, TerminalState::Normal);
+        // A row with an action mask width and old-state width other than the
+        // helper's defaults: push_player after widths are set must match.
+        let dir = std::env::temp_dir().join(format!(
+            "rlgymppo-memory-dump-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        memory.dump_to_dir(&dir).expect("dump");
+        let loaded = Memory::load_from_dir(&dir).expect("load");
+        assert_eq!(loaded.len(), memory.len());
+        assert_eq!(loaded.state_width(), memory.state_width());
+        assert_eq!(loaded.action_mask_width(), memory.action_mask_width());
+        assert_eq!(loaded.old_state_width(), memory.old_state_width());
+        assert_eq!(loaded.states(), memory.states());
+        assert_eq!(loaded.actions(), memory.actions());
+        assert_eq!(loaded.log_probs(), memory.log_probs());
+        assert_eq!(loaded.rewards(), memory.rewards());
+        assert_eq!(loaded.terminals(), memory.terminals());
+        assert_eq!(loaded.trunc_next_states(), memory.trunc_next_states());
+        assert_eq!(loaded.action_masks(), memory.action_masks());
+        assert_eq!(loaded.old_states(), memory.old_states());
+        assert_eq!(loaded.critic_extra_width(), memory.critic_extra_width());
+        assert_eq!(loaded.critic_extras(), memory.critic_extras());
+        assert_eq!(loaded.trunc_next_extras(), memory.trunc_next_extras());
+        // Leave the dump on disk? Tests use a unique temp dir; remove it the
+        // same way the neighboring serde tests do, so /tmp does not grow.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(all(test, feature = "flex"))]

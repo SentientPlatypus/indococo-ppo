@@ -15,10 +15,17 @@ use super::model::Actic;
 
 /// A frozen policy driven from raw game state.
 ///
-/// Per decision interval of `tick_skip` physics ticks, the car keeps its
-/// currently applied controls for [`Self::action_delay`] ticks and then
-/// switches to the new action for the rest of the interval (GigaLearn's
-/// `actionDelay = tickSkip - 1`). `0` applies the new action at once.
+/// Per learner interval of `tick_skip` physics ticks:
+///
+/// - `action_delay > 0`: hold the car's current controls for that many
+///   ticks, then apply the new action for the rest of the interval
+///   (GigaLearn's `actionDelay = tickSkip - 1`). One `build`/`infer` covers
+///   the whole interval.
+/// - `action_delay == 0` and `tick_skip >= 2`: apply this decision for the
+///   first half of the interval, rebuild from the arena, then `build`/`infer`
+///   again for the second half. Ripple decides every 4 ticks this way while
+///   the learner stays on one obs/action/reward per 8-tick interval.
+///   Galactus and Megabyte return 7 and keep the hold-then-switch path.
 pub trait ExternalPolicy: Send + Sync {
     /// Ticks the previous controls are held before the new action applies.
     fn action_delay(&self) -> u8;
@@ -34,6 +41,24 @@ pub trait ExternalPolicy: Send + Sync {
     fn infer(&self, obs: &[f32], masks: &[bool], rows: usize) -> Vec<usize>;
     /// Controls of action `action`.
     fn controls(&self, action: usize) -> CarControls;
+    /// When true, the collector may step physics one tick at a time and call
+    /// [`tick_controls`] so a scripted kickoff can change controls every tick.
+    /// Default false keeps the hold-then-switch path (bit-identical).
+    fn per_tick_controls(&self) -> bool {
+        false
+    }
+    /// True when this interval should use the per-tick hook (e.g. a scripted
+    /// kickoff is in progress). Default false.
+    fn wants_per_tick(&self, state: &GameState) -> bool {
+        let _ = state;
+        false
+    }
+    /// Override for `car` at the current physics tick. `None` keeps the
+    /// hold-then-switch controls already applied for this tick.
+    fn tick_controls(&self, state: &GameState, car: usize) -> Option<CarControls> {
+        let _ = (state, car);
+        None
+    }
 }
 
 /// An [`ExternalPolicy`] in the self-play pool with its sampling weight.

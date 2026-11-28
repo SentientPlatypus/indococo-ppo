@@ -34,6 +34,8 @@ impl Default for SharedInfo {
     }
 }
 
+impl rlgymppo::CriticExtraProvider for SharedInfo {}
+
 impl SharedInfoProvider for SharedInfo {
     fn reset(&mut self, _initial_state: &GameState) {}
 
